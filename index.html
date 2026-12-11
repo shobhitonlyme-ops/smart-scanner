@@ -683,6 +683,29 @@ a{color:var(--b);text-decoration:none}.wl{cursor:pointer}
   transition: all 0.2s;
   margin-left: 8px;
 }
+.mat-chart-btn {
+  background: #1e3a8a;
+  color: #93c5fd;
+  border: 1px solid #3b82f6;
+  border-radius: 20px;
+  padding: 6px 14px;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  margin-left: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  vertical-align: middle;
+}
+.mat-chart-btn:hover {
+  background: #2563eb;
+  color: #fff;
+  transform: translateY(-1px);
+  box-shadow: 0 2px 8px rgba(37,99,235,0.4);
+}
+
 .mat-del-icon:hover {
   color: #ef4444;
   background: rgba(239,68,68,0.1);
@@ -3329,6 +3352,64 @@ PROFIT_JUMP_DATA.forEach(p => {
   }catch(_){}
 })();
 
+// Independent early opportunity engine; legacy strategies remain untouched.
+const EH = (()=>{
+ const avg=a=>a.reduce((x,y)=>x+y,0)/a.length;
+ const hi=a=>Math.max(...a.map(b=>b[0])), lo=a=>Math.min(...a.map(b=>b[1]));
+ const pct=(a,b)=>100*(a/b-1);
+ const ema=(a,n)=>a.slice(n).reduce((v,x)=>v+(x-v)*2/(n+1),avg(a.slice(0,n)));
+ const tr=(b,p)=>Math.max(b[0]-b[1],Math.abs(b[0]-p[2]),Math.abs(b[1]-p[2]));
+ function evaluate(a){
+  if(a.length<61 || a.slice(-61).some(b=>![b[0],b[1],b[2],b[4],b[5]].every(x=>Number.isFinite(x)&&x>0)||b[0]<Math.max(b[2],b[5])||b[1]>Math.min(b[2],b[5]))) return null;
+  a=a.slice(-120); const c=a.at(-1)[2], today=a.at(-1), prior=a.slice(0,-1), closes=a.map(b=>b[2]);
+  const trs=a.slice(1).map((b,i)=>tr(b,a[i])), atr=avg(trs.slice(-21,-1)), contraction=avg(trs.slice(-5))/atr;
+  const vol20=avg(prior.slice(-20).map(b=>b[4])), dry=avg(a.slice(-5).map(b=>b[4]))/vol20, rv=today[4]/vol20;
+  const turnover=avg(prior.slice(-20).map(b=>b[2]*b[4]))/1e7;
+  if(!(atr>0&&vol20>0&&turnover>=5&&c>=50))return null;
+  const e50=ema(closes,50), old50=ema(closes.slice(0,-5),50), e20=ema(closes,20);
+  if(c<e50||e50<=old50||c>e20+2.5*atr||pct(c,closes.at(-4))>6||pct(c,closes.at(-6))>9)return null;
+  const cp=today[0]>today[1]?(c-today[1])/(today[0]-today[1]):0.5;
+  const cmfBars=a.slice(-20), cmf=cmfBars.reduce((v,b)=>v+(b[0]>b[1]?(2*b[2]-b[0]-b[1])/(b[0]-b[1])*b[4]:0),0)/cmfBars.reduce((v,b)=>v+b[4],0);
+  let best=null;
+  for(const n of [10,15,20,30]){
+   const base=prior.slice(-n), r=hi(base), floor=lo(base), width=100*(r-floor)/r, dist=100*(r-c)/r;
+   if(width>12||width<1||dist>2||dist< -1.5)continue;
+   let touches=0,last=-4; base.forEach((b,i)=>{if(b[0]>=r-Math.min(r*.012,atr*.6)&&i-last>=3){touches++;last=i;}});
+   if(touches<2)continue;
+   const half=Math.floor(n/2), rising=lo(base.slice(half))>lo(base.slice(0,half)), tight=hi(base.slice(-5))-lo(base.slice(-5)) <= .65*(r-floor);
+   const fresh=c>r; if(fresh&&!(rv>=1.3&&cp>=.65&&c-r<=atr*.6))continue;
+   if(!fresh&&!(contraction<=.85&&dry<=.9&&tight))continue;
+   if(cmf<-.12||today[0]===today[1])continue;
+   const entry=fresh?Math.max(c,today[0]):r+Math.max(r*.001,atr*.05), sl=Math.min(lo(a.slice(-3)),r-atr*.35)-atr*.05, risk=entry-sl;
+   if(!(risk>0&&risk/entry<=.045))continue;
+   const overhead=prior.slice(-60,-n).map(b=>b[0]).filter(x=>x>entry+atr*.15).sort((x,y)=>x-y)[0];
+   const target=entry+2*risk; if(overhead&&overhead<target)continue;
+   const early=Math.round(25*Math.max(0,Math.min(1,(1.1-contraction)/.5))+20*(tight?1:.4)+15*Math.max(0,Math.min(1,(1.2-dry)/.65))+15*(1-Math.max(0,dist)/3)+10*(rising?1:0)+10*(c>e20?1:.3)+5*(cmf>0?1:0));
+   const next=Math.round(early*.65+15*cp+10*(cmf>0?1:0)+10*Math.min(1,rv/1.2));
+   const item={early,next,entry,sl,target,r,dist,width,n,touches,contraction,dry,rv,cmf,turnover,fresh,cp};
+   if(!best||item.early+item.next>best.early+best.next)best=item;
+  } return best;
+ }
+ let lastU=null, lastSel=null, cache=[];
+ function scan(){if(lastU===U&&lastSel===SEL)return cache;lastU=U;lastSel=SEL;cache=[];
+  if(!SEL||S.intraday)return cache;
+  const dates=DL.filter(d=>d<=SEL&&!DAYS[d].intraday).slice(-120);
+  if(dates.length<61)return cache;
+  for(const s of U){if(s.uc||s.c<=0)continue;const ex=s.hasNSE?'nse':String(s.ex||'NSE').toLowerCase();const a=[];let bad=false;
+   for(const d of dates){const map=DAYS[d][ex]||{}, b=map[s.sym]|| (s.code?map[s.code]:null);if(!b){a.length=0;continue;}if(a.length&&b.p>0&&Math.abs(b.p/a.at(-1)[2]-1)>.035){a.length=0;}a.push([+b.h,+b.l,+b.c,0,+b.v,+b.o]);}
+   const v=evaluate(a);if(v)cache.push({...s,eh:v});
+  }return cache;
+ }
+ function rows(id){const key=id==='eh_next'?'next':'early';return scan().filter(s=>s.eh[key]>= (key==='next'?72:70)&& (key==='next'?s.eh.cp>=.55:!s.eh.fresh)).sort((a,b)=>b.eh[key]-a.eh[key]||a.eh.dist-b.eh.dist).slice(0,10);}
+ function draw(d,id){const key=id==='eh_next'?'next':'early';$('th').innerHTML='<th>Rank</th><th>Symbol</th><th>Close</th><th>Setup score</th><th>Status</th><th>Base days / width</th><th>Resistance / distance</th><th>ATR5/20</th><th>Volume dry-up</th><th>CMF20</th><th>Trigger</th><th>Stop</th><th>2R target</th><th>Chart</th>';
+ $('tb').innerHTML=d.map((s,i)=>{const v=s.eh;return `<tr><td>${i+1}</td><td><b>${e(s.sym)}</b> ${renderExBadge(s)}</td><td>${fm(s.c)}</td><td class="up">${v[key]}/100</td><td>${v.fresh?'Fresh breakout — wait':'Pre-breakout — wait'}</td><td>${v.n} / ${fm(v.width)}%</td><td>${fm(v.r)} / ${fm(v.dist)}%</td><td>${fm(v.contraction)}</td><td>${fm(v.dry)}x</td><td>${fm(v.cmf)}</td><td>${fm(v.entry)}</td><td>${fm(v.sl)}</td><td>${fm(v.target)}</td><td><button data-c="${e(s.sym)}" style="cursor:pointer;padding:2px 8px;background:var(--b);color:#fff;border:0;border-radius:4px;font-size:11px">Chart</button></td></tr>`;}).join('')||'<tr><td colspan="14">No qualified setup. Need at least 61 consecutive completed stock sessions; 120 recommended. Intraday snapshots are not used.</td></tr>';
+ $('desc').innerHTML=`${e(TABS.find(t=>t.id===id).d)} · EOD ${e(SEL||'No data')} · Scores are not probabilities. Trigger is conditional; no automatic orders. <button id="eh_alert" style="cursor:pointer;padding:2px 8px;background:var(--card);color:var(--t);border:1px solid var(--bd);border-radius:4px;font-size:11px;margin-left:6px">Enable / check alerts</button>`;
+ $('eh_alert').onclick=async()=>{if(!('Notification' in window)){alert('Browser notifications unavailable.');return;}try{const p=await Notification.requestPermission();if(p!=='granted'){alert('Notification permission not granted.');return;}notify(true);}catch(err){alert('Notification unavailable: '+err.message);}};
+ }
+ let notified=new Set();function notify(force=false){if(!('Notification'in window)||Notification.permission!=='granted'||SEL!==DL.at(-1))return;const d=rows('eh_next').concat(rows('eh_early'));const unique=[...new Map(d.map(s=>[s.sym,s])).values()];const fresh=unique.filter(s=>!notified.has(SEL+':'+s.sym));if(!fresh.length&&!force)return;try{new Notification('SmartScanner EOD watchlist',{body:(force?unique:fresh).map(s=>s.sym+' @ '+fm(s.eh.entry)).join(', ')||'No qualified setup'});fresh.forEach(s=>notified.add(SEL+':'+s.sym));}catch(err){console.warn(err);}}
+ return {evaluate,rows,draw,notify};
+})();
+
 const TABS = [
   { id: 'matrix', n: '📊 Active Matrix', d: 'Active Watchlist Matrix: Modern Decision Dashboard combining Day, Swing & Invest timeframes with Entry Zones, R:R Targets, Strategy Tags and Clear Buy/Wait/Sell Consideration.', ok: s => !!(s.pred || s.qs || s.isSwingBO || s.isSwingPullback || s.isBTST || WL.has(s.sym)), so: 'pred_score' },
   { id: 'top10_master', n: '🏆 Top 10 High Probability', d: 'Master Multi-Factor Dashboard: Top 10 Bullish, Bearish, Swing & Gap Setups scored on a 100-pt quantitative model. Strict quality threshold (Score ≥ 65). Displays NO TRADE when setups fail standards.', ok: s => s.pred && (s.pred.score >= 50 || s.pred.isQualified), so: 'pred_score' },
@@ -3350,6 +3431,8 @@ const TABS = [
   { id: 'wl', n: '⭐ Watchlist', d: 'Aapke personal saved stocks — multi-day returns, signals, calculated SL/targets aur custom notes.', ok: s => WL.has(s.sym), so: 'sc' },
   { id: 'rbo', n: '🧱 Range Breakout', d: 'Consolidation range breakout: Tight base (lookback 10-60 din) breakout with volume expansion.', ok: s => !!s.rb, so: 'rb' },
   { id: 'nr47', n: '📏 NR4 / NR7', d: 'Volatility contraction: Narrowest range of past 4 or 7 bars. Breakout expansion setup.', ok: s => s.nr4 || s.nr7, so: 'cr' },
+  { id: 'eh_next', n: '⚡ Next Day Explosive Stocks', d: 'Bullish EOD momentum candidates near a tight base; independent ranking.', ok:()=>false, so:'auto' },
+  { id: 'eh_early', n: '🎯 Early Breakout Hunter', d: 'Unbroken tight bases with contraction, dry-up and bullish structure.', ok:()=>false, so:'auto' },
   { id: 'hm', n: '🗺️ Heatmap', d: 'Visual sector & market breadth heatmap color-coded by daily change % and turnover weight.', ok: () => true, so: 'chg' }
 ];
 
@@ -3403,6 +3486,7 @@ function getHistory(s){
 }
 
 function rows(tab){
+  if(tab.id==='eh_next'||tab.id==='eh_early')return EH.rows(tab.id);
   if(tab.id==='wl'){
     const q0=$('q').value.toUpperCase();
     return [...WL].filter(y=>!q0||y.includes(q0)).map(y=>U.find(s=>s.sym===y)||{sym:y,missing:1}).sort((a,b)=>(a.missing?1:0)-(b.missing?1:0)||PW(b)-PW(a));
@@ -3703,7 +3787,7 @@ function render(){
     if($('cs')) $('cs').style.display = '';
   }
 
-  if(!U.length){$('tb').innerHTML='';$('tabs').innerHTML=TABS.map((t,idx)=>`<button class="${t.id===cur?'on':''}" data-t="${t.id}">${t.n}<b>0</b></button>`).join('')+newsTabBtn;return}
+  if(!U.length){if(cur.startsWith('eh_')) EH.draw([],cur); else $('tb').innerHTML='';$('tabs').innerHTML=TABS.map((t,idx)=>`<button class="${t.id===cur?'on':''}" data-t="${t.id}">${t.n}<b>0</b></button>`).join('')+newsTabBtn;return}
   const tab=TABS.find(t=>t.id===cur)||TABS[0];
   cur=tab.id;
   $('tabs').innerHTML=TABS.map((t,idx)=>`<button class="${t.id===cur?'on':''}" data-t="${t.id}" title="Shortcut: [${(idx+1)%10}]">${t.n}<b>${rows(t).length}</b></button>`).join('') + newsTabBtn;
@@ -3713,7 +3797,7 @@ function render(){
   window.IS_RENDERING_TABLE = false;
   $('rbs').style.display=tab.id==='rbo'?'flex':'none';
 
-  const isHm = (cur === 'hm' || window.VIEW_MODE === 'heatmap');
+  const isHm = (!cur.startsWith('eh_') && (cur === 'hm' || window.VIEW_MODE === 'heatmap'));
   const tblWrap = document.querySelector('.w');
   const hmPanel = $('hm-panel');
   const btnTbl = $('v_tbl'), btnHm = $('v_hm');
@@ -3735,6 +3819,7 @@ function render(){
   const patFltEl = $('pat_filter');
   if(patFltEl) patFltEl.style.display = tab.id === 'patterns' ? 'inline-block' : 'none';
 
+  if(tab.id==='eh_next'||tab.id==='eh_early')return EH.draw(d,tab.id);
   if(tab.id==='deliv')return delivRows(d);
   if(tab.id==='news')return newsRows(d);
   if(tab.id==='deals')return dealsRows(d);
@@ -4282,6 +4367,21 @@ function matrixRows(d){
             <button class="matrix-nav-btn ${curView==='wl'?'active':''}" onclick="setMatrixView('wl')">⭐ My Watchlist (${WL.size})</button>
             <button class="matrix-nav-btn ${curView==='all'?'active':''}" onclick="setMatrixView('all')">🌟 All Combined</button>
           </div>
+          <div style="display:flex;align-items:center;gap:6px;background:rgba(0,0,0,0.3);padding:4px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.08);font-size:11.5px">
+            <span class="mu" style="font-weight:700">📈 Chart:</span>
+            <select id="mat_quick_cp" onchange="if($('cp')){$('cp').value=this.value;saveChartSettings();render();}" style="background:transparent;color:#38bdf8;border:none;font-weight:700;font-size:11.5px;outline:none;cursor:pointer">
+              <option value="ci" ${($('cp')&&$('cp').value==='ci')?'selected':''}>Chartink (NSE)</option>
+              <option value="tv" ${($('cp')&&$('cp').value==='tv')?'selected':''}>TradingView</option>
+              <option value="sc" ${($('cp')&&$('cp').value==='sc')?'selected':''}>Screener.in</option>
+              <option value="gf" ${($('cp')&&$('cp').value==='gf')?'selected':''}>Google Finance</option>
+            </select>
+            <select id="mat_quick_ci" onchange="if($('ci')){$('ci').value=this.value;saveChartSettings();render();}" style="background:transparent;color:#cbd5e1;border:none;font-weight:600;font-size:11.5px;outline:none;cursor:pointer">
+              <option value="D" ${($('ci')&&$('ci').value==='D')?'selected':''}>Daily</option>
+              <option value="W" ${($('ci')&&$('ci').value==='W')?'selected':''}>Weekly</option>
+              <option value="M" ${($('ci')&&$('ci').value==='M')?'selected':''}>Monthly</option>
+              <option value="15" ${($('ci')&&$('ci').value==='15')?'selected':''}>15 min</option>
+            </select>
+          </div>
           <button class="matrix-export-btn" onclick="exportMatrixCSV()">📥 Export CSV</button>
         </div>
       </div>
@@ -4357,7 +4457,7 @@ function matrixRows(d){
             <span class="mat-chevron" id="mat_chev_${e(s.sym)}">▼</span>
             <span class="mat-dot ${m.dotColor}"></span>
             <div>
-              <span class="mat-sym">${e(s.sym)}</span>
+              <span class="mat-sym" onclick="event.stopPropagation();openChart('${e(s.sym)}')" data-c="${e(s.sym)}" title="Chart kholein (${$('cp')?$('cp').value.toUpperCase():'Chart'})" style="cursor:pointer;text-decoration:underline;text-underline-offset:2px">${e(s.sym)}</span>
               <div class="mu" style="font-size:10.5px">${renderExBadge(s)} ${e(s.name ? s.name.slice(0, 18) : '')}</div>
             </div>
           </div>
@@ -4390,6 +4490,7 @@ function matrixRows(d){
         </td>
         <td class="center" style="white-space:nowrap" onclick="event.stopPropagation()">
           <button class="mat-action-btn ${actionBtnClass}" onclick="openPredictionAudit('${e(s.sym)}')">${m.decision}</button>
+          <button class="mat-chart-btn" onclick="openChart('${e(s.sym)}')" title="Chart kholein (${$('cp')?$('cp').options[$('cp').selectedIndex].text:'Chart'})">📈 Chart</button>
           <button class="mat-del-icon" onclick="removeStockFromMatrix('${e(s.sym)}')" title="Matrix / Watchlist se hatayein">🗑️</button>
         </td>
       </tr>
@@ -4406,7 +4507,7 @@ function matrixRows(d){
               <div style="display:flex;gap:8px">
                 <button onclick="openPredictionAudit('${e(s.sym)}')" style="padding:4px 10px;background:#0369a1;color:#fff;border:none;border-radius:4px;font-size:11px;font-weight:700;cursor:pointer">⚡ Full Audit Card</button>
                 <button onclick="initiatePaperTrade('${e(s.sym)}', ${(s.c||0).toFixed(2)}, ${(m.sl||0).toFixed(2)}, ${(m.t1||0).toFixed(2)}, ${(m.t1*1.05).toFixed(2)})" style="padding:4px 10px;background:#1e3a8a;border:1px solid #3b82f6;border-radius:4px;font-size:11px;color:#93c5fd;font-weight:700;cursor:pointer">📝 Paper Trade</button>
-                <a href="${s.tv || ('https://in.tradingview.com/chart/?symbol=' + (s.ex==='BSE'?'BSE:':'NSE:') + e(s.sym))}" target="_blank" style="padding:4px 10px;background:var(--b);color:#fff;border-radius:4px;font-size:11px;text-decoration:none;font-weight:700">Chart ↗</a>
+                <button onclick="openChart('${e(s.sym)}')" style="padding:4px 12px;background:var(--b);color:#fff;border-radius:4px;border:none;font-size:11px;font-weight:700;cursor:pointer">📈 Open Chart ↗</button>
               </div>
             </div>
             <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(200px, 1fr));gap:12px;margin-top:6px;font-size:12px">
@@ -5302,6 +5403,7 @@ function refresh(){
   $('dl').innerHTML = lastD ? statusBadge : '<span class="mu">No data</span>';
   if(SEL)$('dt').value=SEL;
   render();
+  EH.notify();
 }
 
 // Loading indicator
@@ -5623,15 +5725,17 @@ function openChart(sym){
   const tvSym = isNse ? ('NSE:' + sym) : (/^[A-Za-z]/.test(sym) ? ('BSE:' + sym) : ('BSE:' + bseCode));
   
   const ciVal = $('ci') ? $('ci').value : 'D';
-  const tvWebUrl = `https://in.tradingview.com/chart/?symbol=${encodeURIComponent(tvSym)}&interval=${ciVal}`;
-  const ciUrl = nse ? `https://chartink.com/stocks/${sy}.html` : `https://chartink.com/`;
-  const scUrl = nse ? `https://www.screener.in/company/${sy}/` : `https://www.screener.in/company/${bseCode}/`;
-  const gfUrl = `https://www.google.com/finance/quote/${encodeURIComponent(nse ? sym + ':NSE' : bseCode + ':BOM')}`;
+  const cstVal = $('cst') ? $('cst').value : '1';
+  const ctVal = $('ct') ? $('ct').value : 'dark';
+  
+  const tvWebUrl = `https://in.tradingview.com/chart/?symbol=${encodeURIComponent(tvSym)}&interval=${ciVal}&theme=${ctVal}&style=${cstVal}`;
+  const ciUrl = isNse ? `https://chartink.com/stocks/${sy}.html` : `https://chartink.com/`;
+  const scUrl = isNse ? `https://www.screener.in/company/${sy}/` : `https://www.screener.in/company/${bseCode}/`;
+  const gfUrl = `https://www.google.com/finance/quote/${encodeURIComponent(isNse ? sym + ':NSE' : bseCode + ':BOM')}`;
 
   const p = $('cp') ? $('cp').value : 'tv';
-  const dest = (p === 'ci' && nse) ? ciUrl : (p === 'sc') ? scUrl : (p === 'gf') ? gfUrl : tvWebUrl;
+  const dest = (p === 'ci' && isNse) ? ciUrl : (p === 'sc') ? scUrl : (p === 'gf') ? gfUrl : tvWebUrl;
   
-  // Directly open full web chart in a new tab without any iframe restrictions
   window.open(dest, '_blank');
 }
 
