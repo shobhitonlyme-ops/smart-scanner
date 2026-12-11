@@ -815,6 +815,20 @@ def sync_market_pulses():
                     if comp and subj:
                         out.append({'company': comp, 'action': subj, 'type': typ, 'logo': comp[:3].upper(), 'exDate': ex})
                 if out:
+                    def parse_corp_dt(it):
+                        s = str(it.get('exDate', '')).replace('-', ' ').strip()
+                        for fmt in ('%d %b %Y', '%Y %m %d', '%d %B %Y'):
+                            try:
+                                return datetime.datetime.strptime(s, fmt)
+                            except Exception:
+                                pass
+                        return datetime.datetime(1970, 1, 1)
+
+                    now_d = get_ist_now().replace(hour=0, minute=0, second=0, microsecond=0)
+                    out.sort(key=lambda it: (
+                        0 if parse_corp_dt(it) >= now_d else 1,
+                        parse_corp_dt(it) if parse_corp_dt(it) >= now_d else -parse_corp_dt(it).timestamp()
+                    ))
                     with open(corp_path, 'w', encoding='utf-8') as f_out:
                         json.dump(out, f_out, indent=2)
                     print(f"[+] Synced {len(out)} live corporate actions to {corp_path}")
