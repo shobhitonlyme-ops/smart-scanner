@@ -12,6 +12,7 @@ import zipfile
 import datetime
 import urllib.request
 import urllib.error
+import urllib.parse
 import time
 import ssl
 import gzip
@@ -31,8 +32,8 @@ def is_market_hours(dt_ist):
     if dt_ist.weekday() >= 5:
         return False
     mins = dt_ist.hour * 60 + dt_ist.minute
-    # Between 09:15 IST (555 min) and 16:30 IST (990 min)
-    return 555 <= mins <= 990
+    # Between 09:15 IST (555 min) and 15:30 IST (930 min)
+    return 555 <= mins < 930
 
 def get_target_dates(max_lookback=35):
     """Returns list of (date_dmy, date_iso, date_ymd) from today backwards in IST"""
@@ -44,7 +45,7 @@ def get_target_dates(max_lookback=35):
     return dates
 
 def fetch_url(url, timeout=25):
-    ctx = ssl._create_unverified_context()
+    ctx = ssl.create_default_context()
     hdrs = dict(HEADERS)
     if 'bseindia' in url:
         hdrs['Referer'] = 'https://www.bseindia.com/'
@@ -132,8 +133,8 @@ def parse_nse_bhav(csv_text):
         if not sym or c <= 0:
             continue
         
-        turnover_lacs = get_val(parts, ['TURNOVER_LACS', 'TOTTRDVAL'])
-        net_trdval = turnover_lacs * 100000.0 if turnover_lacs > 0 else get_val(parts, ['NET_TRDVAL', 'TTLTRFVAL'])
+        turnover_lacs = get_val(parts, ['TURNOVER_LACS'])
+        net_trdval = turnover_lacs * 100000.0 if turnover_lacs > 0 else get_val(parts, ['NET_TRDVAL', 'TTLTRFVAL', 'TOTTRDVAL'])
         
         stocks[sym] = {
             'sym': sym,
@@ -145,7 +146,7 @@ def parse_nse_bhav(csv_text):
             'c': c,
             'p': get_val(parts, ['PREV_CLOSE', 'PREV_CL_PR', 'PREVCLOSE', 'PRVSCLSGPRIC']),
             't': net_trdval,
-            'v': get_val(parts, ['TTL_TRD_QNTY', 'TOTALTRDQTY', 'TOTTRDQTY', 'TTLTRDQTY']),
+            'v': get_val(parts, ['TTL_TRD_QNTY', 'TOTALTRDQTY', 'TOTTRDQTY', 'TTLTRDQTY', 'TTLTRADGVOL']),
             'deliv_per': get_val(parts, ['DELIV_PER', 'DELIV. PER']),
             'deliv_qty': get_val(parts, ['DELIV_QTY', 'DELIV_PER_QTY'])
         }
@@ -274,7 +275,7 @@ def parse_bse_bhav(csv_text):
         cls_idx = get_col(['CLOSE'])
         prev_idx = get_col(['PREVCLOSE', 'PREV_CLOSE'])
         val_idx = get_col(['NET_TURNOV', 'NET_TRDVAL'])
-        vol_idx = get_col(['NO_OF_SHRS', 'NO_OF_TRADES', 'TOTALTRDQTY'])
+        vol_idx = get_col(['NO_OF_SHRS', 'TOTALTRDQTY'])
 
         for line in lines[1:]:
             parts = [p.strip() for p in line.split(',')]
@@ -477,7 +478,7 @@ def get_nov13_verified_deals():
 
 def download_nse_deals():
     deals = {}
-    ctx = ssl._create_unverified_context()
+    ctx = ssl.create_default_context()
     cj = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(
         urllib.request.HTTPSHandler(context=ctx),
@@ -582,19 +583,7 @@ def download_nse_deals():
     # Step 4: Check local workspace CSV files
     if len(deals) < 5:
         import glob
-        for fpath in glob.glob("Large-deals*.csv") + glob.glob("*bulk*.csv"):
-            try:
-                with open(fpath, 'r', encoding='utf-8', errors='ignore') as f:
-                    cnt_before = len(deals)
-                    parse_deals_csv(f.read(), deals)
-                    print(f"[+] Parsed {len(deals) - cnt_before} deals from local file: {fpath}")
-            except Exception: pass
-
-    # Step 5: Verified Seed Fallback (Guarantees 13-Nov deals are ALWAYS present!)
-    seed_deals = get_nov13_verified_deals()
-    for sym, s_data in seed_deals.items():
-        if sym not in deals:
-            deals[sym] = s_data
+        pass  # Undated local files are not safe for current-session deals.
 
     print(f"[+] download_nse_deals returning {len(deals)} stocks with bulk/block deals")
     return deals
@@ -680,7 +669,7 @@ def fetch_live_quotes_batch(symbols, exchange='NSE'):
     
     suffix = '.NS' if exchange == 'NSE' else '.BO'
     sym_query = ','.join([f"{s}{suffix}" for s in symbols])
-    url = f"https://query1.finance.yahoo.com/v7/finance/quote?symbols={sym_query}"
+    url = f"https://query1.finance.yahoo.com/v7/finance/quote?symbols={urllib.parse.quote(sym_query, safe=chr(44))}"
     
     raw = fetch_url(url, timeout=15)
     if not raw:
@@ -693,16 +682,22 @@ def fetch_live_quotes_batch(symbols, exchange='NSE'):
         for item in results:
             raw_sym = item.get('symbol', '')
             clean_sym = raw_sym.replace('.NS', '').replace('.BO', '')
+            stamp = item.get('regularMarketTime')
+            if not isinstance(stamp, (int,float)): continue
+            quote_dt = datetime.datetime.fromtimestamp(stamp, datetime.timezone(datetime.timedelta(hours=5,minutes=30)))
+            now = get_ist_now()
+            if quote_dt.date()!=now.date() or not 555 <= quote_dt.hour*60+quote_dt.minute <= 930 or not -60 <= (now-quote_dt.replace(tzinfo=None)).total_seconds() <= 1800: continue
             price = item.get('regularMarketPrice')
             if price is None or price <= 0:
                 continue
             
-            prev = item.get('regularMarketPreviousClose', price)
-            open_p = item.get('regularMarketOpen', price)
-            high_p = item.get('regularMarketDayHigh', price)
-            low_p = item.get('regularMarketDayLow', price)
+            prev = item.get('regularMarketPreviousClose')
+            open_p = item.get('regularMarketOpen')
+            high_p = item.get('regularMarketDayHigh')
+            low_p = item.get('regularMarketDayLow')
             vol = item.get('regularMarketVolume', 0)
             chg = item.get('regularMarketChangePercent', 0)
+            if not all(isinstance(z,(int,float)) and z>0 for z in (prev,open_p,high_p,low_p,vol)) or high_p<max(price,open_p) or low_p>min(price,open_p): continue
             trdval = vol * price  # Approx turnover in INR
             
             out[clean_sym] = {
@@ -716,7 +711,7 @@ def fetch_live_quotes_batch(symbols, exchange='NSE'):
                 'p': float(prev),
                 't': float(trdval),
                 'v': float(vol),
-                'chg': float(chg)
+                'chg': float(chg), 'quote_ts': stamp, 'quote_date': quote_dt.date().isoformat()
             }
     except Exception as e:
         print(f"[WARN] Error parsing live quote batch: {e}")
@@ -755,17 +750,14 @@ def generate_intraday_snapshot(prior_day, now_ist):
     
     print(f"[+] Live Intraday NSE quotes updated: {len(live_nse)} / {len(target_nse)} stocks")
     
-    # If some NSE stocks weren't updated in live batch, carry over prior info with 0 volume indicator
-    for s in nse_syms:
-        if s not in live_nse and s in prior_nse:
-            live_nse[s] = prior_nse[s]
-
+    # Only validated quotes are published as live. BSE live is not available from this feed.
     live_day = {
         'date': today_iso,
         'intraday': True,
         'intraday_time': time_str,
         'nse': live_nse,
-        'bse': prior_bse,  # Prior BSE baseline
+        'bse': {},  # No validated BSE live quotes
+        'data_quality_version': 2,
         'hl': prior_day.get('hl', {}),
         'band': prior_day.get('band', {}),
         'volg': prior_day.get('volg', {}),
@@ -869,7 +861,7 @@ def run_pipeline():
     print(f"SmartScanner Sync Run: {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')} | Market Active: {market_active}")
     print(f"==================================================")
     
-    dates = get_target_dates(max_lookback=45)
+    dates = get_target_dates(max_lookback=120)
     os.makedirs('data', exist_ok=True)
     os.makedirs('data/history', exist_ok=True)
     
@@ -884,30 +876,32 @@ def run_pipeline():
             try:
                 with open(hist_path, 'r', encoding='utf-8') as f:
                     day_rec = json.load(f)
-                    if (day_rec.get('nse') or day_rec.get('bse')) and not day_rec.get('intraday'):
+                    if (day_rec.get('nse') or day_rec.get('bse')) and not day_rec.get('intraday') and day_rec.get('data_quality_version')==2:
                         # If latest available day is missing deals, F&O, or BSE, actively fetch/restore!
                         if len(saved_days) == 0:
                             if not day_rec.get('deal') or len(day_rec.get('deal', {})) == 0:
                                 print(f"[*] Latest day {date_iso} in cache had empty deals — fetching now...")
-                                day_rec['deal'] = download_nse_deals()
+                                day_rec['deal'] = download_nse_deals() if date_iso == today_iso else {}
                             if not day_rec.get('fut') or len(day_rec.get('fut', {})) == 0:
                                 fut, pcr = download_nse_fno(date_dmy, date_iso)
                                 day_rec['fut'] = fut
                                 day_rec['pcr'] = pcr
                             if not day_rec.get('bse') or len(day_rec.get('bse', {})) < 500:
                                 print(f"[*] Latest day {date_iso} in cache had empty BSE — restoring fallback...")
-                                day_rec['bse'] = get_bse_fallback_stocks()
+                                day_rec['bse'] = parse_bse_bhav(download_bse_bhav(date_ymd,date_dmy))
                             with open(hist_path, 'w', encoding='utf-8') as fw:
                                 json.dump(day_rec, fw, separators=(',', ':'))
                         saved_days.append(day_rec)
                         if date_iso == today_iso:
                             today_eod_found = True
-                        if len(saved_days) >= 45:
+                        if len(saved_days) >= 85:
                             break
                         continue
             except Exception:
                 pass
         
+        if datetime.date.fromisoformat(date_iso).weekday() >= 5 or (date_iso == today_iso and market_active):
+            continue
         # Try downloading Bhavcopy
         print(f"[*] Checking Bhavcopy for: {date_iso}")
         nse_raw = download_nse_bhav(date_dmy)
@@ -915,20 +909,11 @@ def run_pipeline():
         
         bse_raw = download_bse_bhav(date_ymd, date_dmy)
         bse_stocks = parse_bse_bhav(bse_raw)
-        if not bse_stocks or len(bse_stocks) < 500:
-            for p in saved_days:
-                if p.get('bse') and len(p['bse']) > 1000:
-                    bse_stocks = p['bse']
-                    print(f"[*] Restored {len(bse_stocks)} BSE stocks from cached session")
-                    break
-            if not bse_stocks or len(bse_stocks) < 500:
-                bse_stocks = get_bse_fallback_stocks()
-        
         if nse_stocks or bse_stocks:
             print(f"[+] Found Final Bhavcopy for {date_iso} -> NSE: {len(nse_stocks)}, BSE: {len(bse_stocks)}")
             # Auto-Fetch Deals, F&O, and Circuit Bands for the latest available trading day
             is_latest_day = (len(saved_days) == 0)
-            deals_data = download_nse_deals() if is_latest_day else {}
+            deals_data = download_nse_deals() if is_latest_day and date_iso == today_iso else {}
             fno_fut, fno_pcr = download_nse_fno(date_dmy, date_iso) if is_latest_day else ({}, {})
             band_data = auto_detect_circuit_bands(nse_stocks)
             band_data.update(auto_detect_circuit_bands(bse_stocks))
@@ -936,6 +921,7 @@ def run_pipeline():
             day_rec = {
                 'date': date_iso,
                 'intraday': False,
+                'data_quality_version': 2,
                 'nse': nse_stocks,
                 'bse': bse_stocks,
                 'hl': {},
@@ -953,7 +939,7 @@ def run_pipeline():
             saved_days.append(day_rec)
             if date_iso == today_iso:
                 today_eod_found = True
-            if len(saved_days) >= 45:
+            if len(saved_days) >= 85:
                 break
 
     if not saved_days:
@@ -969,7 +955,7 @@ def run_pipeline():
         live_day = generate_intraday_snapshot(prior_day, now_ist)
         if live_day and live_day.get('nse'):
             # Bundle prior completed days into history
-            live_day['history'] = saved_days[-45:]
+            live_day['history'] = saved_days[-85:]
             latest_path = "data/latest.json"
             with open(latest_path, 'w', encoding='utf-8') as f:
                 json.dump(live_day, f, separators=(',', ':'))
@@ -981,21 +967,11 @@ def run_pipeline():
     latest_day = dict(saved_days[-1])
     if not latest_day.get('deal') or len(latest_day.get('deal', {})) == 0:
         print("[*] Ensuring latest_day has deals before publishing...")
-        latest_day['deal'] = download_nse_deals()
+        latest_day['deal'] = download_nse_deals() if latest_day['date']==today_iso else {}
     
-    # GUARANTEE: Ensure latest_day has BSE stocks!
-    if not latest_day.get('bse') or len(latest_day.get('bse', {})) < 500:
-        print("[!] Ensuring latest_day has BSE stocks before publishing...")
-        for p in reversed(saved_days):
-            if p.get('bse') and len(p['bse']) > 1000:
-                latest_day['bse'] = p['bse']
-                break
-        if not latest_day.get('bse') or len(latest_day.get('bse', {})) < 500:
-            latest_day['bse'] = get_bse_fallback_stocks()
-
     prior_days = saved_days[:-1]
     if prior_days:
-        latest_day['history'] = prior_days[-45:]
+        latest_day['history'] = prior_days[-85:]
         print(f"[+] Bundled {len(latest_day['history'])} prior sessions into latest.json")
 
     latest_path = "data/latest.json"

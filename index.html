@@ -3365,7 +3365,7 @@ const EH = (()=>{
   const trs=a.slice(1).map((b,i)=>tr(b,a[i])), atr=avg(trs.slice(-21,-1)), contraction=avg(trs.slice(-5))/atr;
   const vol20=avg(prior.slice(-20).map(b=>b[4])), dry=avg(a.slice(-5).map(b=>b[4]))/vol20, rv=today[4]/vol20;
   const turnover=avg(prior.slice(-20).map(b=>b[2]*b[4]))/1e7;
-  if(!(atr>0&&vol20>0&&turnover>=5&&c>=50))return null;
+  if(!(atr>0&&vol20>0&&turnover>=3&&c>=50))return null;
   const e50=ema(closes,50), old50=ema(closes.slice(0,-5),50), e20=ema(closes,20);
   if(c<e50||e50<=old50||c>e20+2.5*atr||pct(c,closes.at(-4))>6||pct(c,closes.at(-6))>9)return null;
   const cp=today[0]>today[1]?(c-today[1])/(today[0]-today[1]):0.5;
@@ -3373,12 +3373,12 @@ const EH = (()=>{
   let best=null;
   for(const n of [10,15,20,30]){
    const base=prior.slice(-n), r=hi(base), floor=lo(base), width=100*(r-floor)/r, dist=100*(r-c)/r;
-   if(width>12||width<1||dist>2||dist< -1.5)continue;
+   if(width>12||width<1||dist>3||dist< -1.5)continue;
    let touches=0,last=-4; base.forEach((b,i)=>{if(b[0]>=r-Math.min(r*.012,atr*.6)&&i-last>=3){touches++;last=i;}});
    if(touches<2)continue;
    const half=Math.floor(n/2), rising=lo(base.slice(half))>lo(base.slice(0,half)), tight=hi(base.slice(-5))-lo(base.slice(-5)) <= .65*(r-floor);
    const fresh=c>r; if(fresh&&!(rv>=1.3&&cp>=.65&&c-r<=atr*.6))continue;
-   if(!fresh&&!(contraction<=.85&&dry<=.9&&tight))continue;
+   if(!fresh&&!(contraction<=.90&&dry<=1.0&&tight))continue;
    if(cmf<-.12||today[0]===today[1])continue;
    const entry=fresh?Math.max(c,today[0]):r+Math.max(r*.001,atr*.05), sl=Math.min(lo(a.slice(-3)),r-atr*.35)-atr*.05, risk=entry-sl;
    if(!(risk>0&&risk/entry<=.045))continue;
@@ -3390,23 +3390,31 @@ const EH = (()=>{
    if(!best||item.early+item.next>best.early+best.next)best=item;
   } return best;
  }
- let lastU=null, lastSel=null, cache=[];
- function scan(){if(lastU===U&&lastSel===SEL)return cache;lastU=U;lastSel=SEL;cache=[];
-  if(!SEL||S.intraday)return cache;
+ let lastU=null, lastSel=null, cache=[], stats={};
+ function scan(){if(lastU===U&&lastSel===SEL)return cache;lastU=U;lastSel=SEL;cache=[];stats={history:0,setup:0,live:0,eligible:0};
+  if(!SEL)return cache;
   const dates=DL.filter(d=>d<=SEL&&!DAYS[d].intraday).slice(-120);
-  if(dates.length<61)return cache;
+  if(dates.length<61){stats.history=U.length;return cache;}
   for(const s of U){if(s.uc||s.c<=0)continue;const ex=s.hasNSE?'nse':String(s.ex||'NSE').toLowerCase();const a=[];let bad=false;
    for(const d of dates){const map=DAYS[d][ex]||{}, b=map[s.sym]|| (s.code?map[s.code]:null);if(!b){a.length=0;continue;}if(a.length&&b.p>0&&Math.abs(b.p/a.at(-1)[2]-1)>.035){a.length=0;}a.push([+b.h,+b.l,+b.c,0,+b.v,+b.o]);}
-   const v=evaluate(a);if(v)cache.push({...s,eh:v});
+   if(a.length<61){stats.history++;continue;}
+   const v=evaluate(a);if(!v){stats.setup++;continue;}
+   if(S.intraday){const q=(S[ex]||{})[s.sym]||(S[ex]||{})[s.code];
+    if(!q||q.quote_date!==SEL||!q.quote_ts){stats.live++;continue;}
+    const price=+q.c; const dist=100*(v.r-price)/v.r;
+    if(!(price>v.sl&&dist<=3&&price<=v.entry*1.01)){stats.live++;continue;}
+    v.dist=dist; v.live=true; v.fresh=price>v.r;
+   }
+   stats.eligible++;cache.push({...s,eh:v});
   }return cache;
  }
- function rows(id){const key=id==='eh_next'?'next':'early';return scan().filter(s=>s.eh[key]>= (key==='next'?72:70)&& (key==='next'?s.eh.cp>=.55:!s.eh.fresh)).sort((a,b)=>b.eh[key]-a.eh[key]||a.eh.dist-b.eh.dist).slice(0,10);}
+ function rows(id){const key=id==='eh_next'?'next':'early';return scan().filter(s=>s.eh[key]>= (key==='next'?68:65)&& (key==='next'?s.eh.cp>=.55:!s.eh.fresh)).sort((a,b)=>b.eh[key]-a.eh[key]||a.eh.dist-b.eh.dist).slice(0,10);}
  function draw(d,id){const key=id==='eh_next'?'next':'early';$('th').innerHTML='<th>Rank</th><th>Symbol</th><th>Close</th><th>Setup score</th><th>Status</th><th>Base days / width</th><th>Resistance / distance</th><th>ATR5/20</th><th>Volume dry-up</th><th>CMF20</th><th>Trigger</th><th>Stop</th><th>2R target</th><th>Chart</th>';
- $('tb').innerHTML=d.map((s,i)=>{const v=s.eh;return `<tr><td>${i+1}</td><td><b>${e(s.sym)}</b> ${renderExBadge(s)}</td><td>${fm(s.c)}</td><td class="up">${v[key]}/100</td><td>${v.fresh?'Fresh breakout — wait':'Pre-breakout — wait'}</td><td>${v.n} / ${fm(v.width)}%</td><td>${fm(v.r)} / ${fm(v.dist)}%</td><td>${fm(v.contraction)}</td><td>${fm(v.dry)}x</td><td>${fm(v.cmf)}</td><td>${fm(v.entry)}</td><td>${fm(v.sl)}</td><td>${fm(v.target)}</td><td><button data-c="${e(s.sym)}" style="cursor:pointer;padding:2px 8px;background:var(--b);color:#fff;border:0;border-radius:4px;font-size:11px">Chart</button></td></tr>`;}).join('')||'<tr><td colspan="14">No qualified setup. Need at least 61 consecutive completed stock sessions; 120 recommended. Intraday snapshots are not used.</td></tr>';
- $('desc').innerHTML=`${e(TABS.find(t=>t.id===id).d)} · EOD ${e(SEL||'No data')} · Scores are not probabilities. Trigger is conditional; no automatic orders. <button id="eh_alert" style="cursor:pointer;padding:2px 8px;background:var(--card);color:var(--t);border:1px solid var(--bd);border-radius:4px;font-size:11px;margin-left:6px">Enable / check alerts</button>`;
+ $('tb').innerHTML=d.map((s,i)=>{const v=s.eh;return `<tr><td>${i+1}</td><td><b>${e(s.sym)}</b> ${renderExBadge(s)}</td><td>${fm(s.c)}</td><td class="up">${v[key]}/100</td><td>${v[key]>=80?'Strong':'Developing'} · ${v.fresh?'Fresh breakout — wait':'Pre-breakout — wait'}</td><td>${v.n} / ${fm(v.width)}%</td><td>${fm(v.r)} / ${fm(v.dist)}%</td><td>${fm(v.contraction)}</td><td>${fm(v.dry)}x</td><td>${fm(v.cmf)}</td><td>${fm(v.entry)}</td><td>${fm(v.sl)}</td><td>${fm(v.target)}</td><td><button data-c="${e(s.sym)}" style="cursor:pointer;padding:2px 8px;background:var(--b);color:#fff;border:0;border-radius:4px;font-size:11px">Chart</button></td></tr>`;}).join('')||'<tr><td colspan="14">No qualified setup. See screening diagnostics above.</td></tr>';
+ $('desc').innerHTML=`${e(TABS.find(t=>t.id===id).d)} · ${S.intraday?'Live price / completed EOD base':'EOD'} ${e(SEL||'No data')} · History rejects: ${stats.history||0} · Setup rejects: ${stats.setup||0} · Live quote / extension rejects: ${stats.live||0} · Base qualified: ${stats.eligible||0} · Scores are not probabilities. Trigger is conditional; no automatic orders. <button id="eh_alert" style="cursor:pointer;padding:2px 8px;background:var(--card);color:var(--t);border:1px solid var(--bd);border-radius:4px;font-size:11px;margin-left:6px">Enable / check alerts</button>`;
  $('eh_alert').onclick=async()=>{if(!('Notification' in window)){alert('Browser notifications unavailable.');return;}try{const p=await Notification.requestPermission();if(p!=='granted'){alert('Notification permission not granted.');return;}notify(true);}catch(err){alert('Notification unavailable: '+err.message);}};
  }
- let notified=new Set();function notify(force=false){if(!('Notification'in window)||Notification.permission!=='granted'||SEL!==DL.at(-1))return;const d=rows('eh_next').concat(rows('eh_early'));const unique=[...new Map(d.map(s=>[s.sym,s])).values()];const fresh=unique.filter(s=>!notified.has(SEL+':'+s.sym));if(!fresh.length&&!force)return;try{new Notification('SmartScanner EOD watchlist',{body:(force?unique:fresh).map(s=>s.sym+' @ '+fm(s.eh.entry)).join(', ')||'No qualified setup'});fresh.forEach(s=>notified.add(SEL+':'+s.sym));}catch(err){console.warn(err);}}
+ let notified=new Set();function notify(force=false){if(!('Notification'in window)||Notification.permission!=='granted'||SEL!==DL.at(-1))return;const d=rows('eh_next').concat(rows('eh_early'));const unique=[...new Map(d.map(s=>[s.sym,s])).values()];const fresh=unique.filter(s=>!notified.has(SEL+':'+s.sym));if(!fresh.length&&!force)return;try{new Notification('SmartScanner opportunity watchlist',{body:(force?unique:fresh).map(s=>s.sym+' @ '+fm(s.eh.entry)).join(', ')||'No qualified setup'});fresh.forEach(s=>notified.add(SEL+':'+s.sym));}catch(err){console.warn(err);}}
  return {evaluate,rows,draw,notify};
 })();
 
@@ -5370,9 +5378,13 @@ const DB={db:null,ok:false,
 
 async function mergeDay(v){
   const day=DAYS[v.date]||(DAYS[v.date]=Object.assign({date:v.date},NS()));
-  if(v.intraday) day.intraday = true;
+  if(v.intraday === false){
+    if(day.intraday){for(const k of ['nse','bse'])day[k]={};}
+    day.intraday=false;delete day.intraday_time;
+  }else if(v.intraday){if(day.intraday===false)return;day.intraday=true;}
   if(v.intraday_time) day.intraday_time = v.intraday_time;
   for(const k in NS()){
+    if(v.data_quality_version===2 && ['nse','bse'].includes(k)){day[k]=v[k]||{};continue;}
     if(v[k] && Object.keys(v[k]).length){
       day[k]=Object.assign(day[k]||{},v[k]);
     }
