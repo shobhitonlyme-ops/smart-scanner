@@ -3395,8 +3395,10 @@ const EH = (()=>{
   if(!SEL)return cache;
   const dates=DL.filter(d=>d<=SEL&&!DAYS[d].intraday).slice(-120);
   if(dates.length<61){stats.history=U.length;return cache;}
-  for(const s of U){if(s.uc||s.c<=0)continue;const ex=s.hasNSE?'nse':String(s.ex||'NSE').toLowerCase();const a=[];let bad=false;
-   for(const d of dates){const map=DAYS[d][ex]||{}, b=map[s.sym]|| (s.code?map[s.code]:null);if(!b){a.length=0;continue;}if(a.length&&b.p>0&&Math.abs(b.p/a.at(-1)[2]-1)>.035){a.length=0;}a.push([+b.h,+b.l,+b.c,0,+b.v,+b.o]);}
+  const hasKeys=o=>{if(!o)return false;for(const _ in o)return true;return false;};
+  const datesByEx={nse:dates.filter(d=>hasKeys(DAYS[d].nse)),bse:dates.filter(d=>hasKeys(DAYS[d].bse))};
+  for(const s of U){if(s.uc||s.c<=0)continue;const ex=s.hasNSE?'nse':String(s.ex||'NSE').toLowerCase();const exDates=datesByEx[ex]||[];if(exDates.length<61){stats.history++;continue;}const a=[];let bad=false;
+   for(const d of exDates){const map=DAYS[d][ex];const b=map[s.sym]||(s.code?map[s.code]:null);if(!b){a.length=0;continue;}if(a.length&&b.p>0&&Math.abs(b.p/a.at(-1)[2]-1)>.035){a.length=0;}a.push([+b.h,+b.l,+b.c,0,+b.v,+b.o]);}
    if(a.length<61){stats.history++;continue;}
    const v=evaluate(a);if(!v){stats.setup++;continue;}
    if(S.intraday){const q=(S[ex]||{})[s.sym]||(S[ex]||{})[s.code];
