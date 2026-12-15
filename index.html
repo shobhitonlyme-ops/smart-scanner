@@ -5378,20 +5378,46 @@ const DB={db:null,ok:false,
  tx(m,f){return new Promise((res,rej)=>{if(!this.ok)return res([]);const t=this.db.transaction('days',m),r=f(t.objectStore('days'));t.oncomplete=()=>res(r.result);t.onerror=()=>rej(t.error)})},
  all(){return this.tx('readonly',s=>s.getAll())},put(v){return this.tx('readwrite',s=>s.put(v))},del(k){return this.tx('readwrite',s=>s.delete(k))},clear(){return this.tx('readwrite',s=>s.clear())}};
 
-async function mergeDay(v){
+async function mergeDay(v, skipDb=false){
   const day=DAYS[v.date]||(DAYS[v.date]=Object.assign({date:v.date},NS()));
   if(v.intraday === false){
     if(day.intraday){for(const k of ['nse','bse'])day[k]={};}
     day.intraday=false;delete day.intraday_time;
   }else if(v.intraday){if(day.intraday===false)return;day.intraday=true;}
   if(v.intraday_time) day.intraday_time = v.intraday_time;
+  if(v.data_quality_version) day.data_quality_version = v.data_quality_version;
   for(const k in NS()){
     if(v.data_quality_version===2 && ['nse','bse'].includes(k)){day[k]=v[k]||{};continue;}
     if(v[k] && Object.keys(v[k]).length){
       day[k]=Object.assign(day[k]||{},v[k]);
     }
   }
-  await DB.put(day);
+  if(!skipDb){try{await DB.put(day);}catch(dbErr){console.warn('DB put note:', dbErr);}}
+}
+
+async function syncCloudHistory(cloudDay){
+  if(!Array.isArray(cloudDay?.history) || !cloudDay.history.length) return;
+  const toPersist=[];
+  const cnt=o=>o?Object.keys(o).length:0;
+  for(const histDay of cloudDay.history){
+    if(!histDay || !histDay.date) continue;
+    const curDay=DAYS[histDay.date];
+    const needs=!curDay
+      || (curDay.intraday && histDay.intraday===false)
+      || (histDay.data_quality_version===2 && curDay.data_quality_version!==2)
+      || (cnt(histDay.nse)>cnt(curDay.nse))
+      || (cnt(histDay.bse)>cnt(curDay.bse));
+    if(needs){
+      await mergeDay(histDay, true);
+      toPersist.push(DAYS[histDay.date]);
+    }
+  }
+  if(toPersist.length){
+    refresh();
+    for(const dObj of toPersist){
+      try{await DB.put(dObj);}catch(dbErr){console.warn('History DB note:', dbErr);break;}
+    }
+  }
 }
 
 function refresh(){
@@ -5531,17 +5557,11 @@ $('exp').onclick=()=>{
         if(Array.isArray(cloudDay.history) && cloudDay.history.length){
           setTimeout(async()=>{
             try{
-              for(const histDay of cloudDay.history){
-                if(histDay && histDay.date && !DAYS[histDay.date]){
-                  await mergeDay(histDay);
-                }
-              }
-              // Silent refresh once history is fully populated so 20D metrics & patterns update
-              refresh();
+              await syncCloudHistory(cloudDay);
             }catch(err){
               console.warn('History background sync note:', err);
             }
-          }, 100);
+          }, 50);
         }
       }
     } else {
@@ -5765,6 +5785,7 @@ window.syncLiveMarketData = async function(){
         await mergeDay(cloudDay);
         SEL = cloudDay.date;
         refresh();
+        await syncCloudHistory(cloudDay);
       }
     }
   } catch(e) {
