@@ -7,6 +7,7 @@ intraday market quotes so the scanner is 100% LIVE during trading hours!
 
 import os
 import io
+import csv
 import json
 import zipfile
 import datetime
@@ -50,6 +51,9 @@ def fetch_url(url, timeout=25):
     if 'bseindia' in url:
         hdrs['Referer'] = 'https://www.bseindia.com/'
         hdrs['Origin'] = 'https://www.bseindia.com'
+    if 'nseindia.com' in url:
+        hdrs['Referer'] = 'https://www.nseindia.com/'
+        hdrs['Accept'] = '*/*'
     req = urllib.request.Request(url, headers=hdrs)
     try:
         with urllib.request.urlopen(req, context=ctx, timeout=timeout) as resp:
@@ -82,20 +86,24 @@ def extract_csv_from_data(raw_bytes):
 
 # ==================== NSE BHAVCOPY ====================
 def download_nse_bhav(date_dmy):
-    url = f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{date_dmy}.csv"
-    print(f"[*] Downloading NSE Full Bhavcopy: {url}")
-    raw = fetch_url(url)
-    return extract_csv_from_data(raw)
+    ymd = date_dmy[4:] + date_dmy[2:4] + date_dmy[:2]
+    paths = [f"products/content/sec_bhavdata_full_{date_dmy}.csv", f"content/cm/BhavCopy_NSE_CM_0_0_0_{ymd}_F_0000.csv.zip"]
+    for path in paths:
+        for host in ('nsearchives.nseindia.com', 'archives.nseindia.com'):
+            text = extract_csv_from_data(fetch_url(f'https://{host}/{path}', timeout=10))
+            if len(parse_nse_bhav(text)) >= 500:
+                return text
+    return None
 
 def parse_nse_bhav(csv_text):
     if not csv_text:
         return {}
     stocks = {}
-    lines = csv_text.strip().split('\n')
+    lines = list(csv.reader(io.StringIO(csv_text.lstrip('\ufeff'))))
     if len(lines) < 2:
         return {}
     
-    header = [h.strip().upper() for h in lines[0].split(',')]
+    header = [h.strip().upper() for h in lines[0]]
     
     def get_val(row, col_names, default=0.0):
         if isinstance(col_names, str):
@@ -122,7 +130,7 @@ def parse_nse_bhav(csv_text):
         return ""
 
     for line in lines[1:]:
-        parts = [p.strip() for p in line.split(',')]
+        parts = [p.strip() for p in line]
         if len(parts) < len(header):
             continue
         series = get_str(parts, ['SERIES', 'SCTYSRS'])
@@ -871,12 +879,15 @@ def run_pipeline():
     for date_dmy, date_iso, date_ymd in dates:
         hist_path = f"data/history/{date_iso}.json"
         
+        if datetime.date.fromisoformat(date_iso).weekday() >= 5 or (date_iso == today_iso and market_active):
+            continue
+        day_rec = {}
         # Check if already cached on disk (and NOT an intraday snapshot)
         if os.path.exists(hist_path):
             try:
                 with open(hist_path, 'r', encoding='utf-8') as f:
                     day_rec = json.load(f)
-                    if (day_rec.get('nse') or day_rec.get('bse')) and not day_rec.get('intraday') and day_rec.get('data_quality_version')==2:
+                    if len(day_rec.get('nse', {})) >= 500 and len(day_rec.get('bse', {})) >= 500 and not day_rec.get('intraday'):
                         # If latest available day is missing deals, F&O, or BSE, actively fetch/restore!
                         if len(saved_days) == 0:
                             if not day_rec.get('deal') or len(day_rec.get('deal', {})) == 0:
@@ -907,8 +918,14 @@ def run_pipeline():
         nse_raw = download_nse_bhav(date_dmy)
         nse_stocks = parse_nse_bhav(nse_raw)
         
-        bse_raw = download_bse_bhav(date_ymd, date_dmy)
+        bse_raw = download_bse_bhav(date_ymd, date_dmy) if not day_rec.get('bse') or day_rec.get('data_quality_version') != 2 else None
         bse_stocks = parse_bse_bhav(bse_raw)
+        if not day_rec.get('intraday'):
+            nse_stocks = nse_stocks or day_rec.get('nse', {})
+            if day_rec.get('data_quality_version') == 2:
+                bse_stocks = bse_stocks or day_rec.get('bse', {})
+        if not nse_stocks and day_rec.get('data_quality_version') != 2:
+            continue
         if nse_stocks or bse_stocks:
             print(f"[+] Found Final Bhavcopy for {date_iso} -> NSE: {len(nse_stocks)}, BSE: {len(bse_stocks)}")
             # Auto-Fetch Deals, F&O, and Circuit Bands for the latest available trading day
@@ -951,11 +968,11 @@ def run_pipeline():
     
     # CHECK: Is it market hours today and Final EOD Bhavcopy is not yet out?
     if market_active and not today_eod_found:
-        prior_day = saved_days[-1]
+        prior_day = next((d for d in reversed(saved_days) if d.get('nse')), saved_days[-1])
         live_day = generate_intraday_snapshot(prior_day, now_ist)
         if live_day and live_day.get('nse'):
             # Bundle prior completed days into history
-            live_day['history'] = saved_days[-85:]
+            live_day['history'] = saved_days[-60:]
             latest_path = "data/latest.json"
             with open(latest_path, 'w', encoding='utf-8') as f:
                 json.dump(live_day, f, separators=(',', ':'))
@@ -964,14 +981,16 @@ def run_pipeline():
             return
 
     # Otherwise, publish latest completed EOD Bhavcopy
-    latest_day = dict(saved_days[-1])
+    latest_day = dict(next((d for d in reversed(saved_days) if d.get('nse')), saved_days[-1]))
+    if latest_day['date'] != saved_days[-1]['date']:
+        print('[WARN] Newer BSE-only session not published as complete; NSE unavailable.')
     if not latest_day.get('deal') or len(latest_day.get('deal', {})) == 0:
         print("[*] Ensuring latest_day has deals before publishing...")
         latest_day['deal'] = download_nse_deals() if latest_day['date']==today_iso else {}
     
-    prior_days = saved_days[:-1]
+    prior_days = [d for d in saved_days if d['date'] < latest_day['date']]
     if prior_days:
-        latest_day['history'] = prior_days[-85:]
+        latest_day['history'] = prior_days[-60:]
         print(f"[+] Bundled {len(latest_day['history'])} prior sessions into latest.json")
 
     latest_path = "data/latest.json"
